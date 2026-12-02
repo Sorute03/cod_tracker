@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>CoD Stats & Analytics Tracker - Master Edition</title>
+    <title>CoD Stats & Analytics Tracker - Master Edition (Full IndexedDB)</title>
     <style>
         :root {
             --bg-color: #0f172a;
@@ -79,16 +79,20 @@
         .btn-warning:hover { background: #f59e0b; color: white; }
         
         .config-item-row { display: flex; justify-content: space-between; align-items: center; background: rgba(0,0,0,0.2); padding: 8px 12px; border-radius: 6px; margin-bottom: 6px; border: 1px solid var(--card-border); font-size: 0.9rem; }
+        .db-status-badge { font-size: 0.75rem; padding: 3px 8px; border-radius: 12px; background: rgba(16, 185, 129, 0.15); color: var(--success); border: 1px solid rgba(16, 185, 129, 0.4); }
     </style>
 </head>
 <body>
     <div class="container">
         <header>
-            <h1>CoD Stats & Analytics Tracker</h1>
+            <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+                <h1>CoD Stats & Analytics Tracker</h1>
+                <span id="dbStatusBadge" class="db-status-badge">IndexedDB 接続中...</span>
+            </div>
             <div class="header-actions">
                 <button class="btn-accent" onclick="openModal()">➕ 新規マッチ登録</button>
                 <button onclick="openConfigModal()">⚙️ マップ・モード管理</button>
-                <button onclick="exportJSON()">JSON出力</button>
+                <button onclick="exportJSON()">JSON出力 (全データ)</button>
                 <button onclick="document.getElementById('importFile').click()">JSONインポート</button>
                 <input type="file" id="importFile" style="display:none" accept=".json" onchange="importJSON(event)">
             </div>
@@ -355,11 +359,11 @@
         </div>
     </div>
 
-    <!-- モーダル：マップ・モード管理（削除・修正機能付き、関連データ保護＆連動修正対応） -->
+    <!-- モーダル：マップ・モード管理（全データ IndexedDB 保存・削除・修正・連動更新対応） -->
     <div class="modal-overlay" id="configModal">
         <div class="modal-content">
             <button class="modal-close" onclick="closeConfigModal()">&times;</button>
-            <h2 style="margin-bottom: 16px; color: var(--accent);">⚙️ マップ・モード管理</h2>
+            <h2 style="margin-bottom: 16px; color: var(--accent);">⚙️ マップ・モード管理 (IndexedDB 永続化)</h2>
             
             <div style="margin-bottom: 24px;">
                 <h3 style="font-size: 0.95rem; color: var(--text-main); margin-bottom: 8px;">➕ 新規マップ（ステージ）追加</h3>
@@ -409,15 +413,22 @@
                 <button type="button" class="btn-accent" onclick="addCustomMode()" style="width: 100%;">モードを追加</button>
             </div>
 
-            <div>
+            <div style="margin-bottom: 24px;">
                 <h3 style="font-size: 0.95rem; color: var(--text-main); margin-bottom: 8px;">🎮 登録済みモード一覧 (削除・修正)</h3>
                 <div id="configModeList" style="max-height: 180px; overflow-y: auto;"></div>
+            </div>
+
+            <hr style="border-color: var(--card-border); margin: 20px 0;">
+
+            <div>
+                <h3 style="font-size: 0.95rem; color: var(--danger); margin-bottom: 8px;">⚠️ データベース管理</h3>
+                <button type="button" class="btn-danger" onclick="resetSettingsToDefault()" style="padding: 8px 14px; font-size: 0.85rem;">マップ・モード設定を初期状態に戻す (試合履歴は維持)</button>
             </div>
         </div>
     </div>
 
     <script>
-        let MODES_DEF = JSON.parse(localStorage.getItem('cod_custom_modes') || JSON.stringify({
+        const DEFAULT_MODES = {
             public: [
                 { id: "br", label: "バトルロワイヤル", type: "br" },
                 { id: "resurgence", label: "リサージェンス", type: "resurgence" },
@@ -432,29 +443,85 @@
                 { id: "custom_br", label: "カスタム (BR)", type: "br" },
                 { id: "custom_resurgence", label: "カスタム (リサージェンス)", type: "resurgence" }
             ]
-        }));
+        };
 
-        let MAPS_DEF = JSON.parse(localStorage.getItem('cod_custom_maps') || JSON.stringify({
+        const DEFAULT_MAPS = {
             br: ["HAJIN", "Verdansk"],
             resurgence: ["Reverse Island", "Vondel", "zodiac"]
-        }));
+        };
+
+        let MODES_DEF = JSON.parse(JSON.stringify(DEFAULT_MODES));
+        let MAPS_DEF = JSON.parse(JSON.stringify(DEFAULT_MAPS));
 
         let db;
         let matchesData = [];
         const overlayChannel = new BroadcastChannel('cod_stats_channel');
 
-        const request = indexedDB.open("CoD_Stats_DB", 1);
-        request.onerror = e => console.error("IndexedDB error:", e);
-        request.onsuccess = e => {
-            db = e.target.result;
-            loadMatches();
+        // IndexedDB v2: matches ストア + settings ストア（マップ・モード定義も完全IndexedDB管理）
+        const request = indexedDB.open("CoD_Stats_DB", 2);
+        request.onerror = e => {
+            console.error("IndexedDB error:", e);
+            document.getElementById("dbStatusBadge").textContent = "IndexedDB エラー";
+            document.getElementById("dbStatusBadge").style.color = "var(--danger)";
         };
         request.onupgradeneeded = e => {
             db = e.target.result;
             if (!db.objectStoreNames.contains("matches")) {
                 db.createObjectStore("matches", { keyPath: "id" });
             }
+            if (!db.objectStoreNames.contains("settings")) {
+                db.createObjectStore("settings", { keyPath: "key" });
+            }
         };
+        request.onsuccess = e => {
+            db = e.target.result;
+            document.getElementById("dbStatusBadge").textContent = "IndexedDB v2 稼働中 (全データ永続化)";
+            loadSettingsAndMatches();
+        };
+
+        function saveSettingToIDB(key, value) {
+            return new Promise((resolve, reject) => {
+                if (!db) return resolve();
+                const tx = db.transaction("settings", "readwrite");
+                tx.objectStore("settings").put({ key, value });
+                tx.oncomplete = () => resolve();
+                tx.onerror = err => reject(err);
+            });
+        }
+
+        function getSettingFromIDB(key) {
+            return new Promise((resolve) => {
+                if (!db) return resolve(null);
+                const tx = db.transaction("settings", "readonly");
+                const req = tx.objectStore("settings").get(key);
+                req.onsuccess = () => resolve(req.result ? req.result.value : null);
+                req.onerror = () => resolve(null);
+            });
+        }
+
+        async function loadSettingsAndMatches() {
+            // IndexedDBからマップ・モード設定を読み込み（未保存なら旧localStorageから自動移行）
+            let savedModes = await getSettingFromIDB("modes_def");
+            if (!savedModes) {
+                const legacyModes = localStorage.getItem('cod_custom_modes');
+                savedModes = legacyModes ? JSON.parse(legacyModes) : JSON.parse(JSON.stringify(DEFAULT_MODES));
+                await saveSettingToIDB("modes_def", savedModes);
+            }
+            MODES_DEF = savedModes;
+
+            let savedMaps = await getSettingFromIDB("maps_def");
+            if (!savedMaps) {
+                const legacyMaps = localStorage.getItem('cod_custom_maps');
+                savedMaps = legacyMaps ? JSON.parse(legacyMaps) : JSON.parse(JSON.stringify(DEFAULT_MAPS));
+                await saveSettingToIDB("maps_def", savedMaps);
+            }
+            MAPS_DEF = savedMaps;
+
+            initDynamicFilters();
+            updateFormModes();
+            updatePartyAndTeammates();
+            loadMatches();
+        }
 
         function initDynamicFilters() {
             const modeGroup = document.getElementById("filterModeGroup");
@@ -526,7 +593,7 @@
             document.getElementById("configModal").style.display = "none";
         }
 
-        function addCustomMap() {
+        async function addCustomMap() {
             const name = document.getElementById("newMapName").value.trim();
             const type = document.getElementById("newMapType").value;
             if (!name) {
@@ -535,29 +602,29 @@
             }
             if (!MAPS_DEF[type].includes(name)) {
                 MAPS_DEF[type].push(name);
-                localStorage.setItem('cod_custom_maps', JSON.stringify(MAPS_DEF));
+                await saveSettingToIDB("maps_def", MAPS_DEF);
                 initDynamicFilters();
                 updateFormMaps();
                 renderDashboard();
                 document.getElementById("newMapName").value = "";
-                alert(`マップ「${name}」を追加しました！`);
+                alert(`マップ「${name}」をIndexedDBに保存しました！`);
             } else {
                 alert("すでに存在するマップ名です。");
             }
         }
 
-        function deleteMap(type, idx) {
+        async function deleteMap(type, idx) {
             const mapName = MAPS_DEF[type][idx];
             if (!confirm(`マップ「${mapName}」を削除しますか？\n(※すでに登録されている関連マッチデータの履歴は保持されます)`)) return;
             
             MAPS_DEF[type].splice(idx, 1);
-            localStorage.setItem('cod_custom_maps', JSON.stringify(MAPS_DEF));
+            await saveSettingToIDB("maps_def", MAPS_DEF);
             initDynamicFilters();
             updateFormMaps();
             renderDashboard();
         }
 
-        function editMap(type, idx) {
+        async function editMap(type, idx) {
             const oldName = MAPS_DEF[type][idx];
             const newName = prompt(`「${oldName}」の新しいマップ名を入力してください：`, oldName);
             if (!newName || newName.trim() === "" || newName === oldName) return;
@@ -569,7 +636,7 @@
             }
 
             MAPS_DEF[type][idx] = trimmedNew;
-            localStorage.setItem('cod_custom_maps', JSON.stringify(MAPS_DEF));
+            await saveSettingToIDB("maps_def", MAPS_DEF);
 
             const tx = db.transaction("matches", "readwrite");
             const store = tx.objectStore("matches");
@@ -586,12 +653,12 @@
                     initDynamicFilters();
                     updateFormMaps();
                     loadMatches();
-                    alert(`マップ名を「${trimmedNew}」に変更し、関連する過去の試合データもすべて更新しました！`);
+                    alert(`マップ名を「${trimmedNew}」に変更し、IndexedDB内の関連する過去の試合データもすべて更新しました！`);
                 };
             };
         }
 
-        function addCustomMode() {
+        async function addCustomMode() {
             const cat = document.getElementById("newModeCat").value;
             const id = document.getElementById("newModeId").value.trim();
             const label = document.getElementById("newModeLabel").value.trim();
@@ -604,30 +671,30 @@
             if (!MODES_DEF[cat]) MODES_DEF[cat] = [];
             if (!MODES_DEF[cat].some(m => m.id === id)) {
                 MODES_DEF[cat].push({ id, label, type });
-                localStorage.setItem('cod_custom_modes', JSON.stringify(MODES_DEF));
+                await saveSettingToIDB("modes_def", MODES_DEF);
                 initDynamicFilters();
                 updateFormModes();
                 renderDashboard();
                 document.getElementById("newModeId").value = "";
                 document.getElementById("newModeLabel").value = "";
-                alert(`モード「${label}」を追加しました！`);
+                alert(`モード「${label}」をIndexedDBに保存しました！`);
             } else {
                 alert("すでに存在するモードIDです。");
             }
         }
 
-        function deleteMode(cat, idx) {
+        async function deleteMode(cat, idx) {
             const modeObj = MODES_DEF[cat][idx];
             if (!confirm(`モード「${modeObj.label}」を削除しますか？\n(※すでに登録されている関連マッチデータの履歴は保持されます)`)) return;
 
             MODES_DEF[cat].splice(idx, 1);
-            localStorage.setItem('cod_custom_modes', JSON.stringify(MODES_DEF));
+            await saveSettingToIDB("modes_def", MODES_DEF);
             initDynamicFilters();
             updateFormModes();
             renderDashboard();
         }
 
-        function editMode(cat, idx) {
+        async function editMode(cat, idx) {
             const oldMode = MODES_DEF[cat][idx];
             const newLabel = prompt(`「${oldMode.label}」の新しい表示ラベル名を入力してください：`, oldMode.label);
             if (!newLabel || newLabel.trim() === "") return;
@@ -641,7 +708,7 @@
             oldMode.label = trimmedLabel;
             oldMode.id = trimmedId;
 
-            localStorage.setItem('cod_custom_modes', JSON.stringify(MODES_DEF));
+            await saveSettingToIDB("modes_def", MODES_DEF);
 
             const tx = db.transaction("matches", "readwrite");
             const store = tx.objectStore("matches");
@@ -658,9 +725,21 @@
                     initDynamicFilters();
                     updateFormModes();
                     loadMatches();
-                    alert(`モード情報を更新し、関連する過去の試合データもすべて更新しました！`);
+                    alert(`モード情報を更新し、IndexedDB内の関連する過去の試合データもすべて更新しました！`);
                 };
             };
+        }
+
+        async function resetSettingsToDefault() {
+            if (!confirm("マップとモードのリストを初期状態に戻しますか？\n(※登録済みの試合データは一切消えません)")) return;
+            MODES_DEF = JSON.parse(JSON.stringify(DEFAULT_MODES));
+            MAPS_DEF = JSON.parse(JSON.stringify(DEFAULT_MAPS));
+            await saveSettingToIDB("modes_def", MODES_DEF);
+            await saveSettingToIDB("maps_def", MAPS_DEF);
+            initDynamicFilters();
+            updateFormModes();
+            renderDashboard();
+            alert("初期状態に戻しました。");
         }
 
         function toggleRecentCustom() {
@@ -875,7 +954,9 @@
             tx.oncomplete = () => {
                 document.getElementById("matchForm").reset();
                 document.getElementById("inputDate").value = "";
+                document.getElementById("myKDPreview").textContent = "0.00";
                 updateFormModes();
+                updatePartyAndTeammates();
                 closeModal();
                 loadMatches();
             };
@@ -1132,10 +1213,19 @@
         }
 
         function exportJSON() {
-            const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(matchesData, null, 2));
+            const fullBackup = {
+                version: 2,
+                exportedAt: new Date().toISOString(),
+                settings: {
+                    modes: MODES_DEF,
+                    maps: MAPS_DEF
+                },
+                matches: matchesData
+            };
+            const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(fullBackup, null, 2));
             const dlAnchor = document.createElement('a');
             dlAnchor.setAttribute("href", dataStr);
-            dlAnchor.setAttribute("download", `cod_stats_master_backup_${Date.now()}.json`);
+            dlAnchor.setAttribute("download", `cod_stats_idb_backup_${Date.now()}.json`);
             document.body.appendChild(dlAnchor);
             dlAnchor.click();
             dlAnchor.remove();
@@ -1145,16 +1235,37 @@
             const file = e.target.files[0];
             if (!file) return;
             const reader = new FileReader();
-            reader.onload = function(event) {
+            reader.onload = async function(event) {
                 try {
                     const imported = JSON.parse(event.target.result);
+                    // 新形式（settings + matches）と旧形式（matches配列のみ）の両方に対応
                     if (Array.isArray(imported)) {
                         const tx = db.transaction("matches", "readwrite");
                         const store = tx.objectStore("matches");
                         imported.forEach(item => store.put(item));
                         tx.oncomplete = () => {
-                            alert("データのインポートが完了しました！");
+                            alert("試合データのインポートが完了しました！");
                             loadMatches();
+                        };
+                    } else if (imported && Array.isArray(imported.matches)) {
+                        if (imported.settings) {
+                            if (imported.settings.modes) {
+                                MODES_DEF = imported.settings.modes;
+                                await saveSettingToIDB("modes_def", MODES_DEF);
+                            }
+                            if (imported.settings.maps) {
+                                MAPS_DEF = imported.settings.maps;
+                                await saveSettingToIDB("maps_def", MAPS_DEF);
+                            }
+                        }
+                        const tx = db.transaction("matches", "readwrite");
+                        const store = tx.objectStore("matches");
+                        imported.matches.forEach(item => store.put(item));
+                        tx.oncomplete = () => {
+                            initDynamicFilters();
+                            updateFormModes();
+                            loadMatches();
+                            alert("全データ（試合記録・マップ/モード設定）のインポートが完了しました！");
                         };
                     } else {
                         alert("有効なJSONファイルではありません。");
@@ -1164,11 +1275,8 @@
                 }
             };
             reader.readAsText(file);
+            e.target.value = "";
         }
-
-        initDynamicFilters();
-        updateFormModes();
-        updatePartyAndTeammates();
     </script>
 </body>
 </html>
